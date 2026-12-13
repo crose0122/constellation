@@ -12,8 +12,6 @@ name: windows-clean-install-smoke
 # is Windows Server, not Windows 11; the user is an elevated administrator;
 # nobody looks at the screen; there is no sign-out, sign-in or reboot.
 on:
-  push:
-    branches: [ci/windows-clean-install-smoke-385] # TEMP for this verification run; removed before merge
   workflow_dispatch:
 
 env:
