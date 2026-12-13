@@ -121,10 +121,11 @@ function firewallRule() {
 function firewallExists() { return /^Rule Name:\s+Constellation\s*$/m.test(firewallRule().out); }
 function listeners(port) {
   return asList(psJson(
-    `$c=@(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | ForEach-Object { ` +
+    `try { $c=@(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | ForEach-Object { ` +
     "$pr=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" -ErrorAction Stop; " +
     "[pscustomobject]@{ address=$_.LocalAddress; pid=$_.OwningProcess; exe=$pr.ExecutablePath; cmd=$pr.CommandLine } });" +
-    "ConvertTo-Json -InputObject $c -Compress"));
+    "ConvertTo-Json -InputObject $c -Compress } catch { " +
+    "if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { '[]' } else { throw } }"));
 }
 function backendProcesses() {
   return asList(psJson(
