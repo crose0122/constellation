@@ -85,12 +85,13 @@ function sha256File(f) { return crypto.createHash("sha256").update(fs.readFileSy
 
 function uninstallEntries() {
   return asList(psJson(
-    "$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
-    "'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
-    "'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';" +
-    "$e=@(Get-ItemProperty $p -ErrorAction Stop | Where-Object { $_.DisplayName -like 'Constellation*' } | " +
-    "Select-Object DisplayName,DisplayVersion,InstallLocation,UninstallString,QuietUninstallString,PSPath);" +
-    "ConvertTo-Json -InputObject $e -Compress"));
+    "$roots=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'," +
+    "'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'," +
+    "'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall');" +
+    "$items=@(); foreach($root in $roots) { if(Test-Path -LiteralPath $root -ErrorAction Stop) { " +
+    "$items += @(Get-ItemProperty -Path ($root+'\\*') -ErrorAction Stop | Where-Object { $_.DisplayName -like 'Constellation*' } | " +
+    "Select-Object DisplayName,DisplayVersion,InstallLocation,UninstallString,QuietUninstallString,PSPath) } };" +
+    "ConvertTo-Json -InputObject $items -Compress"));
 }
 function taskQuery() {
   const r = run("schtasks.exe", ["/Query", "/TN", TASK, "/XML"]);
@@ -604,7 +605,7 @@ async function phaseBrowser(pw) {
   for (const c of ["msedge", "chrome"]) {
     try { browser = await pw.chromium.launch({ channel: c, headless: true }); channel = c; break; } catch (e) { console.log(`  ${c} not usable: ${e.message.split("\n")[0]}`); }
   }
-  if (!browser) { skip(A, "headless browser screenshots", "neither Edge nor Chrome could be started"); return; }
+  if (!browser) { check(A, "headless browser available for menu and wall screenshots", false, "neither Edge nor Chrome could be started"); return; }
   try {
     const c = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const errors = [], serverErrors = [];
