@@ -72,7 +72,8 @@ class _Lib(unittest.TestCase):
         pid = self.conn.execute(
             f"INSERT INTO photos({keys}) VALUES ({','.join('?' * len(row))})",
             tuple(row.values())).lastrowid
-        self.conn.execute("INSERT INTO tags VALUES (?, 'people', 'alex', 1, 't')",
+        self.conn.execute("INSERT INTO tags(photo_id, dimension, value, confidence, model_version) "
+                          "VALUES (?, 'people', 'alex', 1, 't')",
                           (pid,))
         self.conn.commit()
         return pid, f
