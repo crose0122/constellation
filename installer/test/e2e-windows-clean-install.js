@@ -108,6 +108,13 @@ function backendProcesses() {
     "$c=@(Get-CimInstance Win32_Process -Filter \"Name='memoryvault-brain.exe'\" -ErrorAction SilentlyContinue | " +
     "Select-Object ProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $c -Compress"));
 }
+// The overnight steps: any server-program or cmd process that is not the web server itself.
+function backgroundChain() {
+  return asList(psJson(
+    "$c=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { " +
+    "$_.CommandLine -like '*memoryvault-brain*' -and $_.CommandLine -notlike '* constellation --*' -and $_.Name -ne 'powershell.exe' } | " +
+    "Select-Object Name,ProcessId,CommandLine); ConvertTo-Json -InputObject $c -Compress")).map((p) => ({ ...p, CommandLine: String(p.CommandLine || "").slice(0, 400) }));
+}
 function shortcuts() {
   const r = ps(
     "$roots=@([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('CommonDesktopDirectory')," +
@@ -376,7 +383,11 @@ async function phaseWizard(pw) {
       const n = document.getElementById("next");
       return (n && !n.hidden && /Open the sky|Try again/.test(n.textContent)) || /Pick a family PIN|Where should Constellation keep/.test(document.getElementById("main").innerText);
     }, null, { timeout: 600000 });
-    await sleep(1500);
+    // what the wizard left running for the overnight steps, seen straight away
+    const chain = [];
+    for (let i = 0; i < 4; i++) { chain.push({ afterMs: i * 2500, processes: backgroundChain() }); await sleep(2500); }
+    save("background-processes-after-finish.json", JSON.stringify(chain, null, 2));
+    ctx.chainSeen = chain.some((c) => c.processes.length > 0);
     await shot(w, "w6-sky.png");
     const st = await w.evaluate(() => ({ screen: state.screen, finish: state.finish, error: state.error, pinError: state.pinError,
       libError: state.libError, swept: state.swept, lan: state.lan, log: state.log, libraryRoot: state.cfg.libraryRoot, sources: state.cfg.sources }));
@@ -413,7 +424,8 @@ function phaseSystemState() {
   if (check(A, "scheduled task \"Constellation\" exists", q.code === 0, q.err.trim())) {
     check(A, "task runs at sign-in (logon trigger)", /<LogonTrigger>/.test(q.out));
     check(A, "task runs the launcher in the Constellation folder", q.out.toLowerCase().includes(launcher.toLowerCase()), launcher);
-    check(A, "task runs without administrator rights (LeastPrivilege)", /<RunLevel>LeastPrivilege<\/RunLevel>/.test(q.out));
+    // Task Scheduler leaves the default (LeastPrivilege) out of what it exports.
+    check(A, "task does not ask for administrator rights", !/<RunLevel>HighestAvailable<\/RunLevel>/.test(q.out));
     const s = taskStatus();
     check(A, "task is running now", /^Running$/i.test(s), `Status: ${s}`);
   }
@@ -487,8 +499,9 @@ async function phaseHttp() {
     info(A, `${p} over plain HTTP without the PIN`, `status ${r.status}${r.headers.location ? " -> " + r.headers.location : ""}`);
   }
   if (ca) {
+    // 127.0.0.1, not "localhost": the server listens on IPv4 and Node may try ::1 first.
     const agent = new https.Agent({ ca, servername: "localhost" });
-    const tls = `https://localhost:${TLS_PORT}`;
+    const tls = `https://127.0.0.1:${TLS_PORT}`;
     const hs = async (p, opts = {}) => { const r = await request(https, tls + p, { agent, ...opts }); seen.push(`https ${p} ${r.status}${r.error ? " " + r.error : ""}`); return r; };
     const tmenu = await hs("/menu");
     check(A, "HTTPS answers with a certificate signed by the family certificate", tmenu.status === 200, `status ${tmenu.status} ${tmenu.error || ""}`);
@@ -509,18 +522,41 @@ async function phaseHttp() {
 
   // photos on the wall: the screening step runs in the background after setup
   const W = "wall";
-  let photos = [], waited = 0;
+  const gallery = async () => { const r = await getHttp("/api/gallery?limit=200"); try { return JSON.parse(r.body).photos || []; } catch { return []; } };
+  const progress = async () => { const r = await getHttp("/api/progress"); try { return JSON.parse(r.body); } catch { return {}; } };
+  let photos = [], waited = 0, pr = {};
   const t0 = Date.now();
-  while (Date.now() - t0 < 480000) {
-    const r = await getHttp("/api/gallery?limit=200");
-    try { photos = JSON.parse(r.body).photos || []; } catch { photos = []; }
+  while (Date.now() - t0 < 300000) {
+    photos = await gallery();
+    pr = await progress();
     waited = Math.round((Date.now() - t0) / 1000);
     if (photos.length >= PHOTO_COUNT) break;
     await sleep(5000);
   }
   seen.push(`/api/gallery ${photos.length} photos`);
-  check(W, "photos reach the wall with no PIN (background screening finished)", photos.length > 0, `${photos.length} of ${PHOTO_COUNT} after ${waited} s`);
-  if (photos.length > 0 && photos.length < PHOTO_COUNT) info(W, "not every photo was on the wall when the wait ended", `${photos.length} of ${PHOTO_COUNT}`);
+  info(W, "overnight steps seen running right after setup", ctx.chainSeen ? "yes" : "no process for them was seen in the 10 s after the wizard finished (background-processes-after-finish.json)");
+  check(W, "photos reach the wall on their own, with no PIN (the wizard's background steps)", photos.length > 0,
+    `${photos.length} of ${PHOTO_COUNT} on the wall after ${waited} s; the server's own count: found ${pr.discovered}, checked ${pr.screen_done}, ready to view ${pr.viewable}`);
+  if (!photos.length) {
+    // Tell "the background steps never ran" apart from "screening does not work
+    // here": run the screening step once by hand, as the upstream Linux test does.
+    const envFile = path.join(os.homedir(), "Constellation", ".env");
+    const exe = ctx.installDir && path.join(ctx.installDir, "resources", "backend", "memoryvault-brain.exe");
+    if (exe && fs.existsSync(exe) && fs.existsSync(envFile)) {
+      const env = { ...process.env };
+      for (const line of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) { const m = /^([A-Z0-9_]+)=(.*)$/.exec(line); if (m) env[m[1]] = m[2]; }
+      const r = spawnSync(exe, ["screen"], { env, encoding: "utf8", windowsHide: true, timeout: 600000 });
+      save("screen-by-hand.log", String(r.stdout || "") + String(r.stderr || ""));
+      ctx.screenedByHand = true;
+      deviations.push("No photo reached the wall on its own, so the test ran the server program's screening step once by hand to check the rest of the path.");
+      photos = await gallery();
+      pr = await progress();
+      check(W, "photos reach the wall after the screening step is run by hand (bundled model, no graphics card)", r.status === 0 && photos.length > 0,
+        `exit ${r.status}; ${photos.length} of ${PHOTO_COUNT} on the wall; checked ${pr.screen_done}, ready to view ${pr.viewable}`);
+    }
+  } else if (photos.length < PHOTO_COUNT) {
+    info(W, "not every photo was on the wall when the wait ended", `${photos.length} of ${PHOTO_COUNT}`);
+  }
   if (photos.length) {
     const t = await request(http, base + photos[0].thumb);
     check(W, "a wall thumbnail is served as a JPEG", t.status === 200 && /image\/jpeg/.test(t.headers["content-type"] || "") && t.buf.length > 1000, `status ${t.status}, ${t.buf.length} bytes`);
@@ -566,9 +602,12 @@ async function phaseBrowser(pw) {
     check(A, "/ opens in a real browser with a visible Menu link", home.status === 200 && homeMenu, `status ${home.status}`);
     const wall = await visit("/wall", "b3-wall.png", 15000);
     const w = await wall.pg.evaluate(() => ({ frames: document.querySelectorAll(".aframe").length,
-      loaded: [...document.querySelectorAll(".aframe img")].filter((i) => i.complete && i.naturalWidth > 0).length,
+      // library pictures only: the frame artwork is an <img> too
+      loaded: [...document.querySelectorAll(".aframe img")].filter((i) => /\/(display|thumb)\//.test(i.src) && i.complete && i.naturalWidth > 0).length,
+      empty: (() => { const e = document.getElementById("empty"); return !!e && e.offsetParent !== null ? e.innerText.replace(/\s+/g, " ").slice(0, 200) : ""; })(),
       menu: !!document.querySelector('a[href="/menu"]') }));
-    check(A, "the wall draws frames with loaded pictures (checked by script, not by a person)", w.frames > 0 && w.loaded > 0, `${w.frames} frames, ${w.loaded} pictures loaded`);
+    check(A, `the wall shows the family's pictures in its frames${ctx.screenedByHand ? " (after the screening step was run by hand)" : ""} (checked by script, not by a person)`,
+      w.frames > 0 && w.loaded > 0, `${w.frames} frames, ${w.loaded} library pictures loaded${w.empty ? "; the page says: " + w.empty : ""}`);
     check(A, "the wall has a way back to the menu", w.menu);
     for (const [p, name] of [["/gallery", "b4-gallery.png"], ["/progress", "b5-progress.png"], ["/start", "b6-start.png"]]) {
       const v = await visit(p, name, 4000);
