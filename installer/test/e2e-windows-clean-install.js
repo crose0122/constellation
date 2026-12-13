@@ -70,9 +70,14 @@ function ps(script, opts = {}) {
 }
 function psJson(script) {
   const r = ps(script);
+  if (r.code !== 0 || r.error) throw new Error(`PowerShell inspection failed (exit ${r.code}): ${r.err || r.error}`);
   const t = r.out.trim();
-  if (!t) return null;
-  try { return JSON.parse(t); } catch { return null; }
+  if (!t) throw new Error("PowerShell inspection returned no JSON output");
+  try {
+    const value = JSON.parse(t);
+    if (value === null) throw new Error("null is not a valid inventory response");
+    return value;
+  } catch (e) { throw new Error(`PowerShell inspection returned invalid JSON: ${e.message}`); }
 }
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 function save(name, text) { fs.writeFileSync(path.join(OUT, name), text); }
@@ -83,29 +88,45 @@ function uninstallEntries() {
     "$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
     "'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
     "'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';" +
-    "$e=@(Get-ItemProperty $p -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Constellation*' } | " +
+    "$e=@(Get-ItemProperty $p -ErrorAction Stop | Where-Object { $_.DisplayName -like 'Constellation*' } | " +
     "Select-Object DisplayName,DisplayVersion,InstallLocation,UninstallString,QuietUninstallString,PSPath);" +
     "ConvertTo-Json -InputObject $e -Compress"));
 }
-function taskQuery() { return run("schtasks.exe", ["/Query", "/TN", TASK, "/XML"]); }
+function taskQuery() {
+  const r = run("schtasks.exe", ["/Query", "/TN", TASK, "/XML"]);
+  const output = `${r.out}\n${r.err}`;
+  if (r.code !== 0 && !/cannot find the file specified|the system cannot find the path specified/i.test(output)) {
+    throw new Error(`Task Scheduler inspection failed (exit ${r.code}): ${output.trim() || r.error}`);
+  }
+  return r;
+}
 function taskExists() { return taskQuery().code === 0; }
 function taskStatus() {
   const r = run("schtasks.exe", ["/Query", "/TN", TASK, "/FO", "LIST", "/V"]);
   const m = /^Status:\s*(.+)$/m.exec(r.out);
   return m ? m[1].trim() : "";
 }
-function firewallRule() { return run("netsh", ["advfirewall", "firewall", "show", "rule", `name=${TASK}`, "verbose"]); }
+function firewallRule() {
+  const r = run("netsh", ["advfirewall", "firewall", "show", "rule", `name=${TASK}`, "verbose"]);
+  const output = `${r.out}\n${r.err}`;
+  const found = /^Rule Name:\s+Constellation\s*$/m.test(r.out);
+  const absent = /no rules match the specified criteria/i.test(output);
+  if (r.code !== 0 || (!found && !absent)) {
+    throw new Error(`Windows Firewall inspection failed (exit ${r.code}): ${output.trim() || r.error}`);
+  }
+  return r;
+}
 function firewallExists() { return /^Rule Name:\s+Constellation\s*$/m.test(firewallRule().out); }
 function listeners(port) {
   return asList(psJson(
-    `$c=@(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue | ForEach-Object { ` +
-    "$pr=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" -ErrorAction SilentlyContinue; " +
+    `$c=@(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | ForEach-Object { ` +
+    "$pr=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" -ErrorAction Stop; " +
     "[pscustomobject]@{ address=$_.LocalAddress; pid=$_.OwningProcess; exe=$pr.ExecutablePath; cmd=$pr.CommandLine } });" +
     "ConvertTo-Json -InputObject $c -Compress"));
 }
 function backendProcesses() {
   return asList(psJson(
-    "$c=@(Get-CimInstance Win32_Process -Filter \"Name='memoryvault-brain.exe'\" -ErrorAction SilentlyContinue | " +
+    "$c=@(Get-CimInstance Win32_Process -Filter \"Name='memoryvault-brain.exe'\" -ErrorAction Stop | " +
     "Select-Object ProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $c -Compress"));
 }
 // The overnight steps: any server-program or cmd process that is not the web server itself.
