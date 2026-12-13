@@ -3,6 +3,7 @@ reach this stage. Tags land in the DB with a model_version stamp."""
 
 import base64
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -234,38 +235,37 @@ def has_human_tags(conn, photo_id: int, dimension: str | None = None) -> bool:
     return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
 
 
-def store_human_tags(conn, photo_id: int, tags: dict, *, replace: bool = True) -> list[tuple[str, str]]:
-    """Store curator corrections; later machine re-tags preserve these rows."""
-    if not isinstance(tags, dict):
-        return []
-    if replace and tags:
-        dims = tuple(str(d).strip() for d in tags if str(d).strip())
-        if dims:
-            marks = ",".join("?" for _ in dims)
-            conn.execute(
-                "DELETE FROM tags WHERE photo_id = ? "
-                "AND (source = 'human' OR model_version LIKE '%@schema-%') "
-                f"AND dimension IN ({marks})",
-                (photo_id, *dims),
-            )
-    stored = []
+def store_human_tags(conn, photo_id: int, tags: dict, schema: dict | None = None) -> list[tuple[str, str]]:
+    """Store a person's corrections; later machine re-tags preserve them.
+
+    A correction replaces every tag the photo has in that dimension. Only the
+    dimensions store_tags writes (the vision ones, and year) can be corrected
+    here: people, place and curation belong to other stages that don't check
+    who set a tag. Anything else raises ValueError and changes nothing.
+    """
+    dims = vision_dims(schema or load_schema())
+    rows = []
     for dimension, raw in tags.items():
-        dimension = str(dimension).strip()
-        if not dimension:
-            continue
         values = raw if isinstance(raw, (list, tuple)) else [raw]
-        for raw_value in values:
-            value = str(raw_value).strip()
-            if not value:
-                continue
-            conn.execute(
-                "INSERT OR REPLACE INTO tags(photo_id,dimension,value,confidence,model_version,source) "
-                "VALUES (?,?,?,?,?,?)",
-                (photo_id, dimension, value, 1.0, HUMAN_MODEL_VERSION, "human"),
-            )
-            stored.append((dimension, value))
+        if not values:
+            raise ValueError(f"no value given for {dimension}")
+        for value in values:
+            if dimension == "year":
+                ok = isinstance(value, str) and re.fullmatch(r"[0-9]{4}", value)
+            else:
+                ok = dimension in dims and value in dims[dimension]["values"]
+            if not ok:
+                raise ValueError(f"{dimension}={value!r} can't be set by hand")
+            rows.append((dimension, value))
+    for dimension in tags:
+        conn.execute("DELETE FROM tags WHERE photo_id = ? AND dimension = ?",
+                     (photo_id, dimension))
+    conn.executemany(
+        "INSERT OR REPLACE INTO tags(photo_id,dimension,value,confidence,model_version,source) "
+        "VALUES (?,?,?,?,?,?)",
+        [(photo_id, d, v, 1.0, HUMAN_MODEL_VERSION, "human") for d, v in rows])
     conn.commit()
-    return stored
+    return rows
 
 
 def human_tag_manifest(conn, photo_id: int | None = None) -> list[dict]:

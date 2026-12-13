@@ -25,7 +25,7 @@ class HumanTagTest(unittest.TestCase):
 
     def test_human_tag_survives_machine_retag_and_is_manifested(self):
         schema = load_schema()
-        dimension = next(iter(schema["dimensions"]))
+        dimension = "occasion"  # the tagger writes this one; "people" it never does
         allowed = schema["dimensions"][dimension]["values"]
         machine_value = allowed[0]
         human_value = allowed[-1]
@@ -58,11 +58,29 @@ class HumanTagTest(unittest.TestCase):
 
     def test_correction_replaces_the_machine_tag_at_once(self):
         schema = load_schema()
-        dimension = next(iter(schema["dimensions"]))
+        dimension = "occasion"  # the tagger writes this one; "people" it never does
         allowed = schema["dimensions"][dimension]["values"]
         store_tags(self.conn, self.photo_id, {dimension: allowed[0]}, schema, None)
         store_human_tags(self.conn, self.photo_id, {dimension: allowed[-1]})
         self.assertEqual(self._rows(dimension), [(allowed[-1], "human")])
+
+    def test_correction_clears_the_pets_rollup_too(self):
+        self.conn.execute(
+            "INSERT INTO tags(photo_id,dimension,value,model_version) "
+            "VALUES (?,'pets','Pets','rollup-1.0')", (self.photo_id,))
+        store_human_tags(self.conn, self.photo_id, {"pets": "No Pets"})
+        store_tags(self.conn, self.photo_id, {"pets": "Dog"}, load_schema(), None, replace=True)
+        self.assertEqual(self._rows("pets"), [("No Pets", "human")])
+
+    def test_unsupported_corrections_change_nothing(self):
+        store_human_tags(self.conn, self.photo_id, {"year": "1987"})
+        for bad in ({"people": "Bailey"}, {"curation": "Trash"}, {"occasion": []},
+                    {"occasion": None}, {"occasion": "Not A Value"}, {"year": "87"},
+                    {"year": "2024", "people": "Bailey"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                store_human_tags(self.conn, self.photo_id, bad)
+        self.assertEqual([tuple(r) for r in self.conn.execute(
+            "SELECT dimension, value, source FROM tags")], [("year", "1987", "human")])
 
     def test_legacy_tags_table_gets_additive_migration(self):
         legacy_path = Path(self.tmp.name) / "legacy.db"
