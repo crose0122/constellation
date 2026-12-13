@@ -106,12 +106,15 @@ def store_tags(conn, photo_id: int, raw: dict, schema: dict, taken_at: str | Non
         # is unique to this stage, so faces-1.0, geocode-1.0, rollup-1.0 and
         # curation rows survive a re-tag untouched
         conn.execute(
-            "DELETE FROM tags WHERE photo_id = ? AND model_version LIKE '%@schema-%'",
+            "DELETE FROM tags WHERE photo_id = ? AND model_version LIKE '%@schema-%' "
+            "AND source = 'machine'",
             (photo_id,),
         )
     dims = vision_dims(schema)
     for key, dim in dims.items():
         if key not in raw or not raw[key]:
+            continue
+        if has_human_tags(conn, photo_id, key):
             continue
         values = raw[key] if isinstance(raw[key], list) else [raw[key]]
         canon = {v.lower(): v for v in dim["values"]}
@@ -127,7 +130,8 @@ def store_tags(conn, photo_id: int, raw: dict, schema: dict, taken_at: str | Non
                     "VALUES (?,?,?,?)",
                     (photo_id, key, part, mv),
                 )
-    if taken_at:  # EXIF is authoritative for year (SPEC §5.5)
+    # EXIF is authoritative for year (SPEC §5.5), except over a person's own correction
+    if taken_at and not has_human_tags(conn, photo_id, "year"):
         conn.execute(
             "INSERT OR REPLACE INTO tags(photo_id, dimension, value, model_version) "
             "VALUES (?, 'year', ?, ?)",
@@ -215,3 +219,61 @@ def tag(conn, vision_fn=call_vision, limit: int | None = None,
 
     finish_run(conn, run, stats)
     return stats
+
+
+HUMAN_MODEL_VERSION = "human@manual-1"
+
+
+def has_human_tags(conn, photo_id: int, dimension: str | None = None) -> bool:
+    """Return whether a human has tagged this photo or one dimension."""
+    sql = "SELECT 1 FROM tags WHERE photo_id = ? AND source = 'human'"
+    params = [photo_id]
+    if dimension is not None:
+        sql += " AND dimension = ?"
+        params.append(dimension)
+    return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
+
+
+def store_human_tags(conn, photo_id: int, tags: dict, *, replace: bool = True) -> list[tuple[str, str]]:
+    """Store curator corrections; later machine re-tags preserve these rows."""
+    if not isinstance(tags, dict):
+        return []
+    if replace and tags:
+        dims = tuple(str(d).strip() for d in tags if str(d).strip())
+        if dims:
+            marks = ",".join("?" for _ in dims)
+            conn.execute(
+                "DELETE FROM tags WHERE photo_id = ? "
+                "AND (source = 'human' OR model_version LIKE '%@schema-%') "
+                f"AND dimension IN ({marks})",
+                (photo_id, *dims),
+            )
+    stored = []
+    for dimension, raw in tags.items():
+        dimension = str(dimension).strip()
+        if not dimension:
+            continue
+        values = raw if isinstance(raw, (list, tuple)) else [raw]
+        for raw_value in values:
+            value = str(raw_value).strip()
+            if not value:
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO tags(photo_id,dimension,value,confidence,model_version,source) "
+                "VALUES (?,?,?,?,?,?)",
+                (photo_id, dimension, value, 1.0, HUMAN_MODEL_VERSION, "human"),
+            )
+            stored.append((dimension, value))
+    conn.commit()
+    return stored
+
+
+def human_tag_manifest(conn, photo_id: int | None = None) -> list[dict]:
+    """Return a stable, JSON-ready list of human tag provenance rows."""
+    sql = "SELECT photo_id,dimension,value,model_version,source FROM tags WHERE source='human'"
+    params = ()
+    if photo_id is not None:
+        sql += " AND photo_id = ?"
+        params = (photo_id,)
+    rows = conn.execute(sql + " ORDER BY photo_id,dimension,value", params).fetchall()
+    return [dict(row) for row in rows]
