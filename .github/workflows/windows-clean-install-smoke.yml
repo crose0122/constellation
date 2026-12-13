@@ -1,0 +1,178 @@
+name: windows-clean-install-smoke
+
+# Manual only. Builds the Windows installer from one exact commit (or reuses
+# the installer built by an earlier run), then installs it on a second, fresh
+# Windows runner, drives the first-run wizard, checks the scheduled task, the
+# firewall rule, the pages and the wall, and uninstalls again.
+#
+# Nothing is published: the installer and the evidence are workflow artifacts
+# with a short retention, and the job has read-only access to the repository.
+#
+# What a hosted runner cannot prove is listed in the evidence (matrix.md): it
+# is Windows Server, not Windows 11; the user is an elevated administrator;
+# nobody looks at the screen; there is no sign-out, sign-in or reboot.
+on:
+  push:
+    branches: [ci/windows-clean-install-smoke-385]   # TEMPORARY while the workflow is being developed; removed before merge
+  workflow_dispatch:
+    inputs:
+      product_ref:
+        description: "Full 40-character commit SHA to build the installer from"
+        required: true
+        default: "a4489652c9d51d235289bf8811aca07f1416fbd9"
+      installer_run_id:
+        description: "Optional: reuse the installer artifact of an earlier run of this workflow (skips the build)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the installer from the chosen commit
+    if: ${{ inputs.installer_run_id == '' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PRODUCT_REF: ${{ inputs.product_ref || 'a4489652c9d51d235289bf8811aca07f1416fbd9' }}
+    steps:
+      - name: Refuse anything but a full commit SHA
+        shell: bash
+        run: |
+          [[ "$PRODUCT_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "product_ref must be a full 40-character commit SHA" >&2; exit 1; }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.product_ref || 'a4489652c9d51d235289bf8811aca07f1416fbd9' }}
+          path: product
+          persist-credentials: false
+      - name: The checkout is exactly that commit
+        shell: bash
+        run: |
+          got=$(git -C product rev-parse HEAD)
+          [[ "$got" == "$PRODUCT_REF" ]] || { echo "checked out $got, wanted $PRODUCT_REF" >&2; exit 1; }
+          git -C product status --porcelain
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+      - name: Build the bundled server (the repository's own build-backend.ps1)
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File product\scripts\build-backend.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build-backend.ps1 exited $LASTEXITCODE" }
+          $exe = "product\scripts\dist\memoryvault-brain\memoryvault-brain.exe"
+          if (-not (Test-Path $exe)) { throw "the server program was not built" }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "the built server program does not start (exit $LASTEXITCODE)" }
+      - name: Fetch and verify the screening model (the repository's own fetch-models.sh)
+        shell: bash
+        timeout-minutes: 10
+        run: bash product/installer/fetch-models.sh
+      - name: Install the installer's dependencies from the lockfile
+        working-directory: product/installer
+        run: npm ci --no-audit --no-fund
+      - name: Package the NSIS installer (never publishes)
+        working-directory: product/installer
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          npm run gen:assets
+          if ($LASTEXITCODE -ne 0) { throw "gen:assets failed" }
+          npx electron-builder --win nsis --publish never
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
+      - name: Record what was built
+        shell: pwsh
+        run: |
+          $exe = @(Get-ChildItem product\installer\dist -Filter *.exe)
+          if ($exe.Count -ne 1) { throw "expected exactly one installer, found $($exe.Count)" }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $exe[0].FullName out\
+          $os = Get-CimInstance Win32_OperatingSystem
+          [ordered]@{
+            product_ref = $env:PRODUCT_REF
+            installer = $exe[0].Name
+            sha256 = (Get-FileHash $exe[0].FullName -Algorithm SHA256).Hash.ToLower()
+            bytes = $exe[0].Length
+            built_by_run = "$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            build_os = "$($os.Caption) $($os.Version)"
+            python = (python --version)
+            node = (node --version)
+            note = "Built in CI from the commit above. Not the same bytes as any installer built elsewhere from the same commit: the build is not reproducible."
+          } | ConvertTo-Json | Set-Content -Encoding utf8 out\installer-provenance.json
+          Get-Content out\installer-provenance.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: constellation-windows-installer
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke:
+    name: Install, first run, checks, uninstall on a fresh runner
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      INSTALLER_RUN_ID: ${{ inputs.installer_run_id }}
+    steps:
+      - name: Refuse a run id that is not a number
+        shell: bash
+        run: |
+          [[ -z "$INSTALLER_RUN_ID" || "$INSTALLER_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "installer_run_id must be a number" >&2; exit 1; }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: constellation-windows-installer
+          path: installer-under-test
+          run-id: ${{ inputs.installer_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: The installer matches its recorded checksum
+        shell: pwsh
+        run: |
+          $p = Get-Content installer-under-test\installer-provenance.json -Raw | ConvertFrom-Json
+          $exe = Join-Path installer-under-test $p.installer
+          $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $p.sha256) { throw "installer sha256 $got does not match the recorded $($p.sha256)" }
+          "INSTALLER_EXE=$((Resolve-Path $exe).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          Copy-Item installer-under-test\installer-provenance.json evidence\
+          Get-Content installer-under-test\installer-provenance.json
+      - name: Install the test driver (pinned, no install scripts)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\driver" | Out-Null
+          Set-Location "$env:RUNNER_TEMP\driver"
+          npm init -y | Out-Null
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.58.2
+          if ($LASTEXITCODE -ne 0) { throw "could not install the test driver" }
+      - name: Clean-install smoke test
+        id: smoke
+        shell: pwsh
+        timeout-minutes: 45
+        run: |
+          $env:NODE_PATH = "$env:RUNNER_TEMP\driver\node_modules"
+          node installer\test\e2e-windows-clean-install.js --installer "$env:INSTALLER_EXE" --out "$env:GITHUB_WORKSPACE\evidence"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: windows-clean-install-evidence
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: warn
