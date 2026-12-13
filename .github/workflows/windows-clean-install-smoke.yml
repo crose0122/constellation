@@ -1,9 +1,9 @@
 name: windows-clean-install-smoke
 
-# Manual only. Builds the Windows installer from one exact commit (or reuses
-# the installer built by an earlier run), then installs it on a second, fresh
-# Windows runner, drives the first-run wizard, checks the scheduled task, the
-# firewall rule, the pages and the wall, and uninstalls again.
+# Manual only. Builds the Windows installer from one pinned RC2 source commit,
+# then installs it on a second, fresh Windows runner, drives the first-run
+# wizard, checks the scheduled task, the firewall rule, the pages and the wall,
+# and uninstalls again.
 #
 # Nothing is published: the installer and the evidence are workflow artifacts
 # with a short retention, and the job has read-only access to the repository.
@@ -13,21 +13,15 @@ name: windows-clean-install-smoke
 # nobody looks at the screen; there is no sign-out, sign-in or reboot.
 on:
   push:
-    branches: [ci/windows-clean-install-smoke-385]   # TEMPORARY while the workflow is being developed; removed before merge
+    branches: [ci/windows-clean-install-smoke-385] # TEMP for this verification run; removed before merge
   workflow_dispatch:
-    inputs:
-      product_ref:
-        description: "Full 40-character commit SHA to build the installer from"
-        required: true
-        default: "a4489652c9d51d235289bf8811aca07f1416fbd9"
-      installer_run_id:
-        description: "Optional: reuse the installer artifact of an earlier run of this workflow (skips the build)"
-        required: false
-        default: ""
+
+env:
+  # RC2 source commit: pin the manual smoke to this reviewed, immutable tree.
+  PRODUCT_REF: a4489652c9d51d235289bf8811aca07f1416fbd9
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,12 +29,9 @@ concurrency:
 
 jobs:
   build:
-    name: Build the installer from the chosen commit
-    if: ${{ inputs.installer_run_id == '' }}
+    name: Build the installer from the pinned RC2 source commit
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      PRODUCT_REF: ${{ inputs.product_ref || 'a4489652c9d51d235289bf8811aca07f1416fbd9' }}
     steps:
       - name: Refuse anything but a full commit SHA
         shell: bash
@@ -48,7 +39,7 @@ jobs:
           [[ "$PRODUCT_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "product_ref must be a full 40-character commit SHA" >&2; exit 1; }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.product_ref || 'a4489652c9d51d235289bf8811aca07f1416fbd9' }}
+          ref: a4489652c9d51d235289bf8811aca07f1416fbd9
           path: product
           persist-credentials: false
       - name: The checkout is exactly that commit
@@ -120,16 +111,9 @@ jobs:
   smoke:
     name: Install, first run, checks, uninstall on a fresh runner
     needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      INSTALLER_RUN_ID: ${{ inputs.installer_run_id }}
     steps:
-      - name: Refuse a run id that is not a number
-        shell: bash
-        run: |
-          [[ -z "$INSTALLER_RUN_ID" || "$INSTALLER_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "installer_run_id must be a number" >&2; exit 1; }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -140,12 +124,11 @@ jobs:
         with:
           name: constellation-windows-installer
           path: installer-under-test
-          run-id: ${{ inputs.installer_run_id || github.run_id }}
-          github-token: ${{ github.token }}
       - name: The installer matches its recorded checksum
         shell: pwsh
         run: |
           $p = Get-Content installer-under-test\installer-provenance.json -Raw | ConvertFrom-Json
+          if ($p.product_ref -ne $env:PRODUCT_REF) { throw "installer was built from $($p.product_ref), expected $env:PRODUCT_REF" }
           $exe = Join-Path installer-under-test $p.installer
           $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $p.sha256) { throw "installer sha256 $got does not match the recorded $($p.sha256)" }

@@ -249,12 +249,14 @@ function phaseEnvironment() {
 
 function phasePreState() {
   const A = "clean machine";
-  check(A, "no Constellation entry in installed programs", uninstallEntries().length === 0);
-  check(A, "no scheduled task named Constellation", !taskExists());
-  check(A, "no firewall rule named Constellation", !firewallExists());
-  check(A, "no Constellation folder in the home folder", !fs.existsSync(path.join(os.homedir(), "Constellation")));
-  check(A, `nothing listening on ${HTTP_PORT} or ${TLS_PORT}`, listeners(HTTP_PORT).length === 0 && listeners(TLS_PORT).length === 0);
-  check(A, "no Constellation server process", backendProcesses().length === 0);
+  let clean = true;
+  clean = check(A, "no Constellation entry in installed programs", uninstallEntries().length === 0) && clean;
+  clean = check(A, "no scheduled task named Constellation", !taskExists()) && clean;
+  clean = check(A, "no firewall rule named Constellation", !firewallExists()) && clean;
+  clean = check(A, "no Constellation folder in the home folder", !fs.existsSync(path.join(os.homedir(), "Constellation"))) && clean;
+  clean = check(A, `nothing listening on ${HTTP_PORT} or ${TLS_PORT}`, listeners(HTTP_PORT).length === 0 && listeners(TLS_PORT).length === 0) && clean;
+  clean = check(A, "no Constellation server process", backendProcesses().length === 0) && clean;
+  return clean;
 }
 
 function phaseInstall() {
@@ -675,7 +677,15 @@ async function phaseUninstall() {
   check(A, "firewall rule \"Constellation\" removed", !firewallExists(), firewallExists() ? "the inbound allow rule is still there" : "");
   if (ctx.libraryRoot) {
     const kept = fs.existsSync(path.join(ctx.libraryRoot, "photos.db"));
-    check(A, "the family's library is kept (uninstall must not delete photos)", kept, ctx.libraryRoot);
+    check(A, "the library database is kept after uninstall", kept, ctx.libraryRoot);
+  }
+  if (ctx.photos && ctx.photoDir) {
+    const after = {};
+    if (fs.existsSync(ctx.photoDir)) {
+      for (const f of fs.readdirSync(ctx.photoDir)) after[f] = sha256File(path.join(ctx.photoDir, f));
+    }
+    check(A, "the original photos are still present and unchanged after uninstall",
+      JSON.stringify(after) === JSON.stringify(ctx.photos), `${Object.keys(after).length} files`);
   }
   const dataDir = path.join(os.homedir(), "Constellation");
   info(A, "left in the home folder", fs.existsSync(dataDir) ? `${dataDir}: ${fs.readdirSync(dataDir).join(", ")}` : "nothing");
@@ -710,21 +720,24 @@ async function main() {
   let crash = null;
   try {
     phaseEnvironment();
-    phasePreState();
-    phaseInstall();
-    if (ctx.installed) {
-      await phaseWizard(pw);
-      phaseSystemState();
-      if (ctx.serverRunning) {
-        await phaseHttp();
-        await phaseBrowser(pw);
-        await phaseRestart();
-      } else {
-        skip("pages", "page, wall and browser checks", "no server is running");
-      }
-      await phaseUninstall();
+    if (!phasePreState()) {
+      skip("safety", "install, wizard, server and uninstall", "clean-machine preconditions failed; stopped before making changes");
     } else {
-      skip("wizard", "everything after install", "the install did not produce a program to start");
+      phaseInstall();
+      if (ctx.installed) {
+        await phaseWizard(pw);
+        phaseSystemState();
+        if (ctx.serverRunning) {
+          await phaseHttp();
+          await phaseBrowser(pw);
+          await phaseRestart();
+        } else {
+          skip("pages", "page, wall and browser checks", "no server is running");
+        }
+        await phaseUninstall();
+      } else {
+        skip("wizard", "everything after install", "the install did not produce a program to start");
+      }
     }
   } catch (e) {
     crash = String((e && e.stack) || e);
