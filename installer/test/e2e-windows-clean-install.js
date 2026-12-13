@@ -112,7 +112,8 @@ function firewallRule() {
   const output = `${r.out}\n${r.err}`;
   const found = /^Rule Name:\s+Constellation\s*$/m.test(r.out);
   const absent = /no rules match the specified criteria/i.test(output);
-  if (r.code !== 0 || (!found && !absent)) {
+  if (absent && !found) return r;
+  if (r.code !== 0 || !found) {
     throw new Error(`Windows Firewall inspection failed (exit ${r.code}): ${output.trim() || r.error}`);
   }
   return r;
