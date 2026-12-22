@@ -242,21 +242,38 @@ def store_human_tags(conn, photo_id: int, tags: dict, schema: dict | None = None
     dimensions store_tags writes (the vision ones, and year) can be corrected
     here: people, place and curation belong to other stages that don't check
     who set a tag. Anything else raises ValueError and changes nothing.
+
+    The schema's value counts hold here too, not only in the page: a single
+    dimension and year take exactly one value, a multi dimension at most its
+    max. A value repeated in one correction is stored once. A person's tag
+    is never overwritten by re-tagging, so a wrong count would stay forever.
     """
     dims = vision_dims(schema or load_schema())
     rows = []
     for dimension, raw in tags.items():
-        values = raw if isinstance(raw, (list, tuple)) else [raw]
-        if not values:
+        given = raw if isinstance(raw, (list, tuple)) else [raw]
+        if not given:
             raise ValueError(f"no value given for {dimension}")
-        for value in values:
+        values = []
+        for value in given:
             if dimension == "year":
                 ok = isinstance(value, str) and re.fullmatch(r"[0-9]{4}", value)
             else:
-                ok = dimension in dims and value in dims[dimension]["values"]
+                ok = (dimension in dims and isinstance(value, str)
+                      and value in dims[dimension]["values"])
             if not ok:
                 raise ValueError(f"{dimension}={value!r} can't be set by hand")
-            rows.append((dimension, value))
+            if value not in values:
+                values.append(value)
+        if dimension == "year" or dims[dimension]["type"] != "multi":
+            limit = 1
+        else:
+            limit = dims[dimension].get("max")
+        if limit is not None and len(values) > limit:
+            raise ValueError(
+                f"{dimension} takes at most {limit} value"
+                f"{'' if limit == 1 else 's'}, got {len(values)}")
+        rows.extend((dimension, value) for value in values)
     for dimension in tags:
         conn.execute("DELETE FROM tags WHERE photo_id = ? AND dimension = ?",
                      (photo_id, dimension))
@@ -277,3 +294,22 @@ def human_tag_manifest(conn, photo_id: int | None = None) -> list[dict]:
         params = (photo_id,)
     rows = conn.execute(sql + " ORDER BY photo_id,dimension,value", params).fetchall()
     return [dict(row) for row in rows]
+
+
+def editable_dims() -> dict:
+    """The tagger page's menu — every dimension a hand may correct: the
+    vision ones, plus year. People and curation stay off the page: those
+    stages do not check who set a tag yet, and names belong to the People
+    page."""
+    schema = load_schema()
+    out: dict = {}
+    for key, dim in vision_dims(schema).items():
+        out[key] = {
+            "label": dim.get("label", key),
+            "multi": dim["type"] == "multi",
+            "max": dim.get("max"),
+            "values": list(dim["values"]),
+        }
+    out["year"] = {"label": "Year", "multi": False, "max": 1, "values": [],
+                   "kind": "year"}
+    return out

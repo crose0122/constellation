@@ -45,8 +45,9 @@ ROUTES: dict[str, str] = {
     "/api/photo": OPEN, "/api/gallery": OPEN,
     "/api/auth/status": OPEN, "/api/auth/login": OPEN, "/api/auth/logout": OPEN,
     # private reads — PIN
-    "/people": PIN, "/person": PIN, "/curation": PIN,
+    "/people": PIN, "/person": PIN, "/curation": PIN, "/tagger": PIN,
     "/api/people": PIN, "/api/person": PIN, "/api/curation": PIN,
+    "/api/tagger": PIN,
     "/api/purged": PIN, "/api/vaulted": PIN, "/api/vault/folders": PIN,
     # exact folders on this computer (library, Personal Vault) — the getting-
     # started page shows them after sign-in; never on the open wall
@@ -58,7 +59,7 @@ ROUTES: dict[str, str] = {
     "/api/people/label": PIN_WRITE, "/api/purge": PIN_WRITE,
     "/api/photo/share": PIN_WRITE, "/api/photo/vault": PIN_WRITE,
     "/api/photo/markdelete": PIN_WRITE, "/api/photo/remove": PIN_WRITE,
-    "/api/curation/restore": PIN_WRITE,
+    "/api/curation/restore": PIN_WRITE, "/api/photo/tags": PIN_WRITE,
 }
 # prefixes (content-addressed media)
 PREFIXES: tuple[tuple[str, str], ...] = (
