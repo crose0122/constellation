@@ -3,6 +3,7 @@ reach this stage. Tags land in the DB with a model_version stamp."""
 
 import base64
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -106,12 +107,15 @@ def store_tags(conn, photo_id: int, raw: dict, schema: dict, taken_at: str | Non
         # is unique to this stage, so faces-1.0, geocode-1.0, rollup-1.0 and
         # curation rows survive a re-tag untouched
         conn.execute(
-            "DELETE FROM tags WHERE photo_id = ? AND model_version LIKE '%@schema-%'",
+            "DELETE FROM tags WHERE photo_id = ? AND model_version LIKE '%@schema-%' "
+            "AND source = 'machine'",
             (photo_id,),
         )
     dims = vision_dims(schema)
     for key, dim in dims.items():
         if key not in raw or not raw[key]:
+            continue
+        if has_human_tags(conn, photo_id, key):
             continue
         values = raw[key] if isinstance(raw[key], list) else [raw[key]]
         canon = {v.lower(): v for v in dim["values"]}
@@ -127,7 +131,8 @@ def store_tags(conn, photo_id: int, raw: dict, schema: dict, taken_at: str | Non
                     "VALUES (?,?,?,?)",
                     (photo_id, key, part, mv),
                 )
-    if taken_at:  # EXIF is authoritative for year (SPEC §5.5)
+    # EXIF is authoritative for year (SPEC §5.5), except over a person's own correction
+    if taken_at and not has_human_tags(conn, photo_id, "year"):
         conn.execute(
             "INSERT OR REPLACE INTO tags(photo_id, dimension, value, model_version) "
             "VALUES (?, 'year', ?, ?)",
@@ -215,3 +220,60 @@ def tag(conn, vision_fn=call_vision, limit: int | None = None,
 
     finish_run(conn, run, stats)
     return stats
+
+
+HUMAN_MODEL_VERSION = "human@manual-1"
+
+
+def has_human_tags(conn, photo_id: int, dimension: str | None = None) -> bool:
+    """Return whether a human has tagged this photo or one dimension."""
+    sql = "SELECT 1 FROM tags WHERE photo_id = ? AND source = 'human'"
+    params = [photo_id]
+    if dimension is not None:
+        sql += " AND dimension = ?"
+        params.append(dimension)
+    return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
+
+
+def store_human_tags(conn, photo_id: int, tags: dict, schema: dict | None = None) -> list[tuple[str, str]]:
+    """Store a person's corrections; later machine re-tags preserve them.
+
+    A correction replaces every tag the photo has in that dimension. Only the
+    dimensions store_tags writes (the vision ones, and year) can be corrected
+    here: people, place and curation belong to other stages that don't check
+    who set a tag. Anything else raises ValueError and changes nothing.
+    """
+    dims = vision_dims(schema or load_schema())
+    rows = []
+    for dimension, raw in tags.items():
+        values = raw if isinstance(raw, (list, tuple)) else [raw]
+        if not values:
+            raise ValueError(f"no value given for {dimension}")
+        for value in values:
+            if dimension == "year":
+                ok = isinstance(value, str) and re.fullmatch(r"[0-9]{4}", value)
+            else:
+                ok = dimension in dims and value in dims[dimension]["values"]
+            if not ok:
+                raise ValueError(f"{dimension}={value!r} can't be set by hand")
+            rows.append((dimension, value))
+    for dimension in tags:
+        conn.execute("DELETE FROM tags WHERE photo_id = ? AND dimension = ?",
+                     (photo_id, dimension))
+    conn.executemany(
+        "INSERT OR REPLACE INTO tags(photo_id,dimension,value,confidence,model_version,source) "
+        "VALUES (?,?,?,?,?,?)",
+        [(photo_id, d, v, 1.0, HUMAN_MODEL_VERSION, "human") for d, v in rows])
+    conn.commit()
+    return rows
+
+
+def human_tag_manifest(conn, photo_id: int | None = None) -> list[dict]:
+    """Return a stable, JSON-ready list of human tag provenance rows."""
+    sql = "SELECT photo_id,dimension,value,model_version,source FROM tags WHERE source='human'"
+    params = ()
+    if photo_id is not None:
+        sql += " AND photo_id = ?"
+        params = (photo_id,)
+    rows = conn.execute(sql + " ORDER BY photo_id,dimension,value", params).fetchall()
+    return [dict(row) for row in rows]
