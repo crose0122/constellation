@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Constellation — correct tags</title>
+<link rel="icon" href="/static/icon-192.png">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: #010409; color: #dfeefa;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 1rem; max-width: 980px; margin: 0 auto;
+  }
+  h1 { font-size: 1.05rem; }
+  .sub { color: #5f7d95; font-size: 0.8rem; margin: 0.25rem 0 1rem; line-height: 1.4; }
+  a { color: #8fd4ff; }
+  .hidden { display: none; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 0.5rem;
+  }
+  .p { display: block; text-decoration: none; border-radius: 10px; overflow: hidden;
+    background: #0a1420; border: 1px solid #1c3e60; }
+  .p img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #photoBox { display: flex; gap: 1rem; align-items: flex-start; flex-wrap: wrap;
+    background: #0a1420; border: 1px solid #1c3e60; border-radius: 12px;
+    padding: 0.8rem; }
+  #photo { max-width: 320px; max-height: 320px; border-radius: 8px;
+    background: #010409; }
+  .dim { margin-bottom: 1rem; background: #0a1420; border: 1px solid #1c3e60;
+    border-radius: 12px; padding: 0.7rem 0.8rem; }
+  .dim h2 { font-size: 0.95rem; margin-bottom: 0.45rem; }
+  .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .chip { cursor: pointer; user-select: none; padding: 0.3rem 0.7rem;
+    border-radius: 99px; border: 1px solid #2f5d8f; background: #0d1626;
+    color: #bfe1f5; font-size: 0.82rem; }
+  .chip.sel { background: #17497b; border-color: #49c6ff; color: #fff; }
+  .chip.src-human { border-color: #2ea04366; }
+  .badge { font-size: 0.68rem; padding: 0.05rem 0.45rem; border-radius: 999px;
+    border: 1px solid #2f5d8f; color: #7f9bb3; vertical-align: middle; }
+  .badge.human { border-color: #2ea043; color: #7ee29c; }
+  #save { width: 100%; padding: 0.75rem; margin: 0.4rem 0 1rem; border: 0;
+    border-radius: 10px; background: #17497b; color: #fff; font-size: 1rem;
+    cursor: pointer; }
+  #save:disabled { background: #14314b; color: #6f8ea8; cursor: not-allowed; }
+  #status { font-size: 0.85rem; color: #7ee29c; min-height: 1.2rem; }
+  #status.err { color: #ff9b9b; }
+  .note { font-size: 0.75rem; color: #5f7d95; margin-top: 0.35rem; line-height: 1.35; }
+</style>
+</head>
+<body>
+<!-- way out from every page: back to the menu (Task 386) -->
+<a href="/menu" id="menuChip" aria-label="Back to the menu" style="position:fixed;top:.6rem;right:.6rem;z-index:10;padding:.35rem .7rem;border-radius:999px;background:#0d1117e6;color:#c9d1d9;border:1px solid #30363d;font:600 .85rem system-ui,sans-serif;text-decoration:none">☰ Menu</a>
+<h1>Correct tags</h1>
+<p class="sub">Fix what the tagger got wrong. Saved answers carry your name
+(they are stored as a person's tags), and a re-tag never overwrites them.
+Names aren't on this page — they belong to the <a href="/people">People</a> area.</p>
+<div class="grid" id="pick"></div>
+<div id="editor" class="hidden">
+  <div id="photoBox">
+    <img id="photo" alt="Photo being corrected">
+    <div class="sub" id="meta"></div>
+  </div>
+  <div id="dims"></div>
+  <button id="save" disabled>Save corrections</button>
+  <p id="status" aria-live="polite"></p>
+  <p class="sub"><a href="/tagger">← pick another photo</a></p>
+</div>
+<script src="/static/pin.js"></script>
+<script>
+"use strict";
+const pid = new URLSearchParams(location.search).get("photo");
+const pick = document.getElementById("pick");
+const editor = document.getElementById("editor");
+const dimsBox = document.getElementById("dims");
+const saveBtn = document.getElementById("save");
+const status = document.getElementById("status");
+/* only dimensions the person actually changed are sent — an untouched chip
+   never gets re-credited as a person's tag */
+let current = { photo: null, chosen: {}, dirty: false };
+
+function note(msg, err) {
+  status.textContent = msg;
+  status.classList.toggle("err", Boolean(err));
+}
+
+function showErr(res, fallback) {
+  return res.json().then(j => note(j && j.error ? j.error : fallback, true))
+    .catch(() => note(fallback, true));
+}
+
+function chipRow(dim, editable) {
+  const wrap = document.createElement("div");
+  wrap.className = "dim";
+  const h = document.createElement("h2");
+  const src = (current.tags[dim] && current.tags[dim].source) || "machine";
+  const b = document.createElement("span");
+  b.className = "badge" + (src === "human" ? " human" : "");
+  b.textContent = src === "human" ? "your correction" : "tagger";
+  h.textContent = editable.label + " ";
+  h.appendChild(b);
+  wrap.appendChild(h);
+  const chips = document.createElement("div");
+  chips.className = "chips";
+  const chosen = current.chosen[dim];
+  if (editable.kind === "year") {
+    const input = document.createElement("input");
+    input.type = "text"; input.inputMode = "numeric";
+    input.maxLength = 4; input.placeholder = "year, e.g. 2019";
+    input.value = chosen.length ? chosen[0] : "";
+    input.style.padding = "0.35rem 0.6rem"; input.style.borderRadius = "8px";
+    input.style.border = "1px solid #2f5d8f"; input.style.background = "#0d1626";
+    input.style.color = "#bfe1f5"; input.style.width = "9rem";
+    input.addEventListener("input", () => {
+      const v = input.value.trim();
+      current.chosen[dim] = /^\d{4}$/.test(v) ? [v] : [];
+      mark();
+    });
+    chips.appendChild(input);
+  } else {
+    for (const value of editable.values) {
+      const c = document.createElement("div");
+      c.className = "chip" + (chosen.includes(value) ? " sel" : "");
+      c.textContent = value;
+      c.setAttribute("role", "button");
+      c.tabIndex = 0;
+      const flip = () => {
+        if (editable.multi) {
+          const i = current.chosen[dim].indexOf(value);
+          if (i >= 0) current.chosen[dim].splice(i, 1);
+          else {
+            if (editable.max && current.chosen[dim].length >= editable.max) {
+              note(editable.label + " holds at most " + editable.max +
+                   " — remove one first.", true);
+              return;
+            }
+            current.chosen[dim].push(value);
+          }
+        } else {
+          current.chosen[dim] = current.chosen[dim][0] === value ? [] : [value];
+        }
+        c.classList.toggle("sel", current.chosen[dim].includes(value));
+        mark();
+      };
+      c.addEventListener("click", flip);
+      c.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); }
+      });
+      chips.appendChild(c);
+    }
+  }
+  wrap.appendChild(chips);
+  return wrap;
+}
+
+function mark() {
+  current.dirty = Object.entries(current.chosen).some(([d, vs]) => {
+    const before = (current.tags[d] && current.tags[d].values) || [];
+    return JSON.stringify(vs) !== JSON.stringify(before);
+  });
+  saveBtn.disabled = !current.dirty;
+}
+
+function render(data) {
+  current = { photo: data.photo, tags: data.tags, chosen: {}, dirty: false };
+  document.getElementById("photo").src = data.photo.display;
+  const meta = document.getElementById("meta");
+  meta.textContent = (data.photo.taken_at || "").slice(0, 10) +
+    " · photo #" + data.photo.id;
+  dimsBox.textContent = "";
+  for (const dim of Object.keys(data.editable)) {
+    const ed = data.editable[dim];
+    const before = (data.tags[dim] && data.tags[dim].values) || [];
+    current.chosen[dim] = ed.kind === "year" ? (before.length ? [before[0]] : [])
+                                             : before.slice();
+    dimsBox.appendChild(chipRow(dim, ed));
+  }
+  mark();
+  editor.classList.remove("hidden");
+}
+
+saveBtn.addEventListener("click", () => {
+  const changed = {};
+  for (const [d, vs] of Object.entries(current.chosen)) {
+    const before = (current.tags[d] && current.tags[d].values) || [];
+    if (JSON.stringify(vs) !== JSON.stringify(before) && vs.length)
+      changed[d] = vs;
+  }
+  if (!Object.keys(changed).length) {
+    note("Nothing corrected yet.", false);
+    return;
+  }
+  saveBtn.disabled = true;
+  note("Saving…", false);
+  fetch("/api/photo/tags", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ photo_id: Number(pid), tags: changed }),
+  }).then(res => {
+    if (res.ok) return res.json().then(() => {
+      note("Saved — these answers now outlive a re-tag.", false);
+      load(true);
+    });
+    return showErr(res, res.status === 400 ? "That correction isn't one the tagger accepts."
+      : "Could not save (HTTP " + res.status + ").");
+  }).catch(() => note("Could not save.", true));
+});
+
+function loadPhoto() {
+  fetch("/api/tagger?photo=" + encodeURIComponent(pid))
+    .then(res => {
+      if (res.ok) return res.json();
+      return res.json().then(j => { throw new Error(j && j.error || "http " + res.status); });
+    })
+    .then(render)
+    .catch(e => note("This photo isn't available (" + e.message + ").", true));
+}
+
+function loadRecent() {
+  fetch("/api/tagger").then(res => res.json()).then(d => {
+    pick.textContent = "";
+    if (!d.recent || !d.recent.length) {
+      const p = document.createElement("p");
+      p.className = "sub"; p.textContent = "Nothing ready to correct yet.";
+      pick.appendChild(p);
+      return;
+    }
+    for (const r of d.recent) {
+      const a = document.createElement("a");
+      a.className = "p"; a.href = "/tagger?photo=" + r.id;
+      const img = document.createElement("img");
+      img.src = r.thumb; img.loading = "lazy"; img.alt = "photo " + r.id;
+      a.appendChild(img);
+      pick.appendChild(a);
+    }
+  }).catch(() => {});
+}
+
+function load(same) {
+  if (pid) { loadRecentOnce(); loadPhoto(); }
+  else loadRecent();
+}
+let recentDone = false;
+function loadRecentOnce() { if (!recentDone) { recentDone = true; loadRecent(); } }
+
+load();
+</script>
+</body>
+</html>

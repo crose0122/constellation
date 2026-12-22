@@ -148,12 +148,14 @@ class PrivateSurfacesTest(_Base):
     # Written out by hand ON PURPOSE. Deriving this list from auth.ROUTES
     # would let a route silently drop out of the test the moment someone
     # reclassifies it as OPEN (mutation-proven: /api/purge -> OPEN passed).
-    PRIVATE_READS = ["/people", "/person", "/curation", "/api/people", "/api/person",
-                     "/api/curation", "/api/purged", "/api/vaulted", "/face/abc.jpg",
-                     "/api/setup/where"]
+    PRIVATE_READS = ["/people", "/person", "/curation", "/tagger",
+                     "/api/people", "/api/person", "/api/curation",
+                     "/api/tagger", "/api/purged", "/api/vaulted",
+                     "/face/abc.jpg", "/api/setup/where"]
     WRITES = ["/api/people/notthem", "/api/people/removeall", "/api/people/label",
               "/api/purge", "/api/photo/share", "/api/photo/vault",
-              "/api/photo/markdelete", "/api/photo/remove", "/api/curation/restore"]
+              "/api/photo/markdelete", "/api/photo/remove",
+              "/api/curation/restore", "/api/photo/tags"]
     PRIVATE = PRIVATE_READS + WRITES
 
     def test_expected_classification_is_exact(self):
