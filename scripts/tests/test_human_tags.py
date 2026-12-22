@@ -76,7 +76,11 @@ class HumanTagTest(unittest.TestCase):
         store_human_tags(self.conn, self.photo_id, {"year": "1987"})
         for bad in ({"people": "Bailey"}, {"curation": "Trash"}, {"occasion": []},
                     {"occasion": None}, {"occasion": "Not A Value"}, {"year": "87"},
-                    {"year": "2024", "people": "Bailey"}):
+                    {"year": "2024", "people": "Bailey"},
+                    # more values than the schema lets the dimension hold
+                    {"occasion": ["Graduation", "Birthday"]},
+                    {"emotion": ["Joyful", "Tender", "Funny", "Proud", "Chaotic"]},
+                    {"year": ["1999", "2004"]}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 store_human_tags(self.conn, self.photo_id, bad)
         self.assertEqual([tuple(r) for r in self.conn.execute(

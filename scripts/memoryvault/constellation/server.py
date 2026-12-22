@@ -28,6 +28,14 @@ from . import auth
 STATIC_DIR = Path(__file__).parent / "static"
 DEFAULT_K = 8
 
+# What the tagger page may show and correct — the same photos the gallery
+# shows: screened safe, and not curated away.
+_TAGGER_VISIBLE = (
+    "status IN ('screened','tagged','noted') AND id NOT IN "
+    "(SELECT photo_id FROM tags WHERE dimension = 'curation' "
+    "AND value IN ('Trash','Removed','Delete'))"
+)
+
 
 def _node(row) -> dict:
     keys = row.keys()
@@ -670,7 +678,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             wconn = connect(config.DB_PATH)
             try:
-                if wconn.execute("SELECT 1 FROM photos WHERE id = ?",
+                # only a photo the tagger page would list can be corrected:
+                # trashed, removed, vaulted and purged rows answer 404
+                if wconn.execute("SELECT 1 FROM photos WHERE id = ? AND "
+                                 + _TAGGER_VISIBLE,
                                  (int(pid),)).fetchone() is None:
                     self._deny(404, "no such photo")
                     return
@@ -954,9 +965,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not pid:
                     rows = conn.execute(
                         "SELECT id, sha256, taken_at FROM photos "
-                        "WHERE status IN ('screened','tagged','noted') AND id NOT IN "
-                        "  (SELECT photo_id FROM tags WHERE dimension = 'curation' "
-                        "   AND value IN ('Trash','Removed','Delete')) "
+                        "WHERE " + _TAGGER_VISIBLE + " "
                         "ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT 60"
                     ).fetchall()
                     self._json({"recent": [_node(r) for r in rows]})
@@ -965,7 +974,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._deny(404, "no such photo")
                     return
                 row = conn.execute(
-                    "SELECT id, sha256, taken_at, media_kind FROM photos WHERE id = ?",
+                    "SELECT id, sha256, taken_at, media_kind FROM photos "
+                    "WHERE id = ? AND " + _TAGGER_VISIBLE,
                     (int(pid),)).fetchone()
                 if row is None:
                     self._deny(404, "no such photo")

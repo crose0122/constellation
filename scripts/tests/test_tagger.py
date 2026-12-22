@@ -258,7 +258,15 @@ class TaggerFlowTest(_Base):
         for bad in ({"people": "Bailey"}, {"curation": "Trash"},
                     {"occasion": "Not A Value"}, {"occasion": []},
                     {"year": "87"}, {"year": []},
-                    {"occasion": "Birthday", "people": "Bailey"}):
+                    {"occasion": "Birthday", "people": "Bailey"},
+                    # the schema's value counts hold for a direct POST too
+                    {"occasion": ["Graduation", "Birthday"]},
+                    {"emotion": ["Joyful", "Tender", "Funny", "Proud",
+                                 "Chaotic"]},
+                    {"year": ["1999", "2004"]},
+                    {"occasion": "Birthday", "activity": ["Sports", "Cooking",
+                                                          "Gaming"]},
+                    {"occasion": [["Birthday"]]}):
             with self.subTest(bad=bad):
                 status, _, body, _ = self.req(
                     "POST", "/api/photo/tags", self.signed,
@@ -267,6 +275,73 @@ class TaggerFlowTest(_Base):
                 self.assertIn("error", json.loads(body))
         self.assertEqual(self.tag_rows(), before,
                          "a refused correction changed the library")
+
+    def test_a_multi_dimension_takes_up_to_its_max(self):
+        status, *_ = self.req(
+            "POST", "/api/photo/tags", self.signed,
+            {"photo_id": self.photo_id,
+             "tags": {"emotion": ["Joyful", "Tender", "Funny"]}})
+        self.assertEqual(status, 200)
+        self.assertEqual([v for v, s in self.tag_rows("emotion")],
+                         ["Funny", "Joyful", "Tender"])
+
+    def test_a_repeated_value_is_stored_once(self):
+        status, _, body, _ = self.req(
+            "POST", "/api/photo/tags", self.signed,
+            {"photo_id": self.photo_id,
+             "tags": {"occasion": ["Birthday", "Birthday"],
+                      "emotion": ["Joyful", "Joyful", "Proud", "Proud"],
+                      "year": ["1987", "1987"]}})
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [(s["dimension"], s["value"]) for s in json.loads(body)["stored"]],
+            [("occasion", "Birthday"), ("emotion", "Joyful"),
+             ("emotion", "Proud"), ("year", "1987")])
+        self.assertEqual(self.tag_rows("occasion"), [("Birthday", "human")])
+        self.assertEqual(self.tag_rows("emotion"),
+                         [("Joyful", "human"), ("Proud", "human")])
+        self.assertEqual(self.tag_rows("year"), [("1987", "human")])
+
+    def test_a_photo_the_page_would_not_list_is_404(self):
+        """Trashed, removed, vaulted and purged photos are hidden from the
+        recent list; asking for one by id reads and corrects nothing."""
+        hidden = []
+        wconn = db.connect(config.DB_PATH)
+        try:
+            for i, status in enumerate(("vaulted", "purged", "review",
+                                        "discovered")):
+                cur = wconn.execute(
+                    "INSERT INTO photos(sha256,status,created_at,taken_at) "
+                    "VALUES (?,?,'now','2019-07-01')", (f"st{i}", status))
+                hidden.append((status, cur.lastrowid))
+            for i, curation in enumerate(("Trash", "Removed", "Delete")):
+                cur = wconn.execute(
+                    "INSERT INTO photos(sha256,status,created_at,taken_at) "
+                    "VALUES (?,'tagged','now','2019-07-01')", (f"cu{i}",))
+                wconn.execute(
+                    "INSERT INTO tags(photo_id,dimension,value,confidence,"
+                    "model_version,source) VALUES (?,?,?,?,?,?)",
+                    (cur.lastrowid, "curation", curation, 1.0, "test", "machine"))
+                hidden.append((curation, cur.lastrowid))
+            wconn.commit()
+        finally:
+            wconn.close()
+        before = self.tag_rows()
+        status, _, body, _ = self.req("GET", "/api/tagger", self.signed)
+        self.assertEqual(status, 200)
+        self.assertEqual([p["id"] for p in json.loads(body)["recent"]],
+                         [self.photo_id])
+        for why, pid in hidden:
+            with self.subTest(hidden=why):
+                self.assertEqual(
+                    self.req("GET", "/api/tagger?photo=%d" % pid,
+                             self.signed)[0], 404)
+                self.assertEqual(
+                    self.req("POST", "/api/photo/tags", self.signed,
+                             {"photo_id": pid,
+                              "tags": {"occasion": "Birthday"}})[0], 404)
+        self.assertEqual(self.tag_rows(), before,
+                         "a hidden photo was corrected")
 
     def test_empty_payload_is_400(self):
         status, *_ = self.req("POST", "/api/photo/tags", self.signed,
