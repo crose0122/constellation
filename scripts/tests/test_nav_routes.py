@@ -10,10 +10,15 @@ Pins down, over real HTTP:
 - a browser asking for a private page over plain HTTP with nowhere to redirect
   gets a readable HTML page with Home/Menu links; API callers still get JSON.
 - signed in over TLS, /people and /curation answer 200 with the control.
+- the /api/dbg telemetry beacon answers 204 even when its log's directory is
+  missing or unwritable — the write is dropped, the route never 500s (the
+  Windows RC 445/448 finding: a hardcoded /tmp/ beacon log 500'd every
+  beacon on a host with no such directory).
 
 Run: python3 -m pytest tests/test_nav_routes.py -q
 """
 
+import builtins
 import http.client
 import json
 import os
@@ -177,6 +182,62 @@ class MissingLibraryTest(_Server):
         status, _, body, _ = self.req("/api/progress")
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(body)["error"], "db unavailable")
+
+
+class DbgBeaconTest(_Server):
+    """Windows RC 445/448: /api/dbg opened a hardcoded /tmp/constellation-dbg
+    log, so on a Windows host with no such directory every beacon fetch (sent
+    by constellation.js) came back 500. The beacon is fire-and-forget
+    telemetry: a missing or unwritable log directory must drop the line, not
+    fail the route."""
+
+    def _point_log(self, path):
+        """Route the beacon log at `path` (a no-op attribute pre-fix)."""
+        saved = getattr(srv, "DBG_LOG", None)
+        srv.DBG_LOG = path
+        return saved
+
+    def _unpoint_log(self, saved):
+        if saved is None:
+            delattr(srv, "DBG_LOG")
+        else:
+            srv.DBG_LOG = saved
+
+    def test_beacon_answers_204_when_log_dir_missing(self):
+        # Pre-fix the path was the hardcoded /tmp/... (absent on Windows), so
+        # intercept any open() of that filename to stand in for the RC host
+        # whose log directory didn't exist. Post-fix DBG_LOG is overridden to
+        # an absent directory and the interception is a redundant no-op.
+        absent = str(self.tmp / "no-such-dir" / "constellation-dbg.log")
+        saved = self._point_log(absent)
+        real_open = builtins.open
+
+        def log_dir_missing(file, *args, **kw):
+            if "constellation-dbg.log" in str(file):
+                raise FileNotFoundError(2, "No such file or directory",
+                                        str(file))
+            return real_open(file, *args, **kw)
+
+        try:
+            with mock.patch("builtins.open", log_dir_missing):
+                status, _, body, _ = self.req("/api/dbg?q=rc-beacon", HTML)
+        finally:
+            self._unpoint_log(saved)
+        self.assertEqual(status, 204, body[:120])
+
+    def test_beacon_writes_to_the_overridable_log_path(self):
+        # The beacon must write through the module constant (overridable),
+        # not a hardcoded path: a fix that merely swallowed the error while
+        # keeping /tmp/ still fails this.
+        log_path = self.tmp / "dbg-log" / "constellation-dbg.log"
+        log_path.parent.mkdir()
+        saved = self._point_log(str(log_path))
+        try:
+            status, _, body, _ = self.req("/api/dbg?q=pin", HTML)
+        finally:
+            self._unpoint_log(saved)
+        self.assertEqual(status, 204, body[:120])
+        self.assertIn("q=pin", log_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

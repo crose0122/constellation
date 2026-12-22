@@ -15,6 +15,7 @@ import json
 import random
 import sqlite3
 import sys
+import tempfile
 import traceback
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +28,10 @@ from . import auth
 
 STATIC_DIR = Path(__file__).parent / "static"
 DEFAULT_K = 8
+# The /api/dbg beacon log. Never a hardcoded /tmp/: a Windows host has no such
+# directory, and a telemetry beacon must not be able to 500 its route (RC
+# 445/448) — the handler drops the line when the write raises OSError.
+DBG_LOG = str(Path(tempfile.gettempdir()) / "constellation-dbg.log")
 
 # What the tagger page may show and correct — the same photos the gallery
 # shows: screened safe, and not curated away.
@@ -846,9 +851,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, (STATIC_DIR / "sw.js").read_bytes(),
                            "application/javascript")
             elif url.path == "/api/dbg":
+                # fire-and-forget telemetry: a missing or unwritable log
+                # directory drops the line, never the route (a 500 here is
+                # what RC 445/448 hit where /tmp/ didn't exist).
                 ua = self.headers.get("User-Agent", "?")
-                with open("/tmp/constellation-dbg.log", "a") as fh:
-                    fh.write(f"{url.query} UA={ua}\n")
+                try:
+                    with open(DBG_LOG, "a") as fh:
+                        fh.write(f"{url.query} UA={ua}\n")
+                except OSError:
+                    pass
                 self._send(204, b"", "text/plain")
             elif url.path == "/api/people":
                 rows = conn.execute(
