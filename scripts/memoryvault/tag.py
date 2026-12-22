@@ -277,3 +277,22 @@ def human_tag_manifest(conn, photo_id: int | None = None) -> list[dict]:
         params = (photo_id,)
     rows = conn.execute(sql + " ORDER BY photo_id,dimension,value", params).fetchall()
     return [dict(row) for row in rows]
+
+
+def editable_dims() -> dict:
+    """The tagger page's menu — every dimension a hand may correct: the
+    vision ones, plus year. People and curation stay off the page: those
+    stages do not check who set a tag yet, and names belong to the People
+    page."""
+    schema = load_schema()
+    out: dict = {}
+    for key, dim in vision_dims(schema).items():
+        out[key] = {
+            "label": dim.get("label", key),
+            "multi": dim["type"] == "multi",
+            "max": dim.get("max"),
+            "values": list(dim["values"]),
+        }
+    out["year"] = {"label": "Year", "multi": False, "max": 1, "values": [],
+                   "kind": "year"}
+    return out

@@ -408,6 +408,7 @@ PAGES: dict[str, str] = {
     "/gallery": "gallery.html", "/people": "people.html",
     "/person": "person.html", "/node": "node.html",
     "/curation": "curation.html", "/progress": "progress.html",
+    "/tagger": "tagger.html",
 }
 
 
@@ -653,6 +654,37 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"{auth.CSRF_COOKIE}=; Path=/; Max-Age=0")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif path == "/api/photo/tags":
+            # A person's corrections from the tagger page. The same gate as
+            # every other mutation: classification table, TLS, family PIN
+            # session, CSRF header — _gate() refuses before the handler if any
+            # of them are missing.
+            if not self._gate(path):
+                return
+            from .. import tag as tagmod
+            body = self._read_json_body()
+            pid = str(body.get("photo_id", ""))
+            tags = body.get("tags")
+            if not pid.isdigit() or not isinstance(tags, dict) or not tags:
+                self._deny(400, "no correction in this request")
+                return
+            wconn = connect(config.DB_PATH)
+            try:
+                if wconn.execute("SELECT 1 FROM photos WHERE id = ?",
+                                 (int(pid),)).fetchone() is None:
+                    self._deny(404, "no such photo")
+                    return
+                try:
+                    stored = tagmod.store_human_tags(wconn, int(pid), tags)
+                except ValueError as e:
+                    self._send(400, json.dumps({"error": str(e)}).encode(),
+                               "application/json")
+                    return
+            finally:
+                wconn.close()
+            self._json({"ok": True,
+                        "stored": [{"dimension": d, "value": v}
+                                   for d, v in stored]})
         else:
             self._send(404 if auth.classify(path) is None else 405,
                        b"not found", "text/plain")
@@ -913,6 +945,43 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(label_cluster(wconn, cid, label))
                 finally:
                     wconn.close()
+            elif url.path == "/api/tagger":
+                # Tagger page data. Without ?photo= → the newest correctable
+                # photos; with it → that photo's current tags (with provenance)
+                # and the schema dimensions a hand may correct.
+                from .. import tag as tagmod
+                pid = (q.get("photo", [""])[0] or "").strip()
+                if not pid:
+                    rows = conn.execute(
+                        "SELECT id, sha256, taken_at FROM photos "
+                        "WHERE status IN ('screened','tagged','noted') AND id NOT IN "
+                        "  (SELECT photo_id FROM tags WHERE dimension = 'curation' "
+                        "   AND value IN ('Trash','Removed','Delete')) "
+                        "ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT 60"
+                    ).fetchall()
+                    self._json({"recent": [_node(r) for r in rows]})
+                    return
+                if not pid.isdigit():
+                    self._deny(404, "no such photo")
+                    return
+                row = conn.execute(
+                    "SELECT id, sha256, taken_at, media_kind FROM photos WHERE id = ?",
+                    (int(pid),)).fetchone()
+                if row is None:
+                    self._deny(404, "no such photo")
+                    return
+                tags: dict = {}
+                for r in conn.execute(
+                        "SELECT dimension, value, model_version, source FROM tags "
+                        "WHERE photo_id = ? ORDER BY dimension, value", (int(pid),)):
+                    d = tags.setdefault(r["dimension"],
+                                        {"values": [], "source": "machine",
+                                         "model_version": r["model_version"]})
+                    d["values"].append(r["value"])
+                    if (r["source"] or "machine") == "human":
+                        d["source"] = "human"
+                self._json({"photo": _node(row), "tags": tags,
+                            "editable": tagmod.editable_dims()})
             elif url.path == "/api/gallery":
                 off = int(q.get("offset", [0])[0])
                 lim = min(200, int(q.get("limit", [120])[0]))
